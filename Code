@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""
+CrossFit Tracker - local, offline, zero dependencies (Python 3.8+).
+
+Run:  python cf_tracker.py
+Data is stored in cf_tracker.db next to this script (override with CF_DB env var).
+
+Tracks: main lifts + PRs, WODs (HR median/max), cardio (run/bike/row),
+daily check-ins (sleep/soreness/energy), and gives training & rest advice.
+"""
+import os
+import sqlite3
+import statistics
+from datetime import date, datetime, timedelta
+
+DB_PATH = os.environ.get("CF_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cf_tracker.db"))
+
+LIFTS = ["Back Squat", "Deadlift", "Overhead Press", "Bench Press", "Clean & Jerk", "Snatch"]
+OLYMPIC = {"Clean & Jerk", "Snatch"}
+CARDIO_TYPES = ["Run", "Bike", "Row", "Other"]
+WOD_FORMATS = ["AMRAP", "For Time", "EMOM", "Intervals", "Other"]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS strength(
+  id INTEGER PRIMARY KEY, day TEXT, lift TEXT, weight REAL, reps INTEGER, sets INTEGER,
+  rpe REAL, duration_min REAL, notes TEXT);
+CREATE TABLE IF NOT EXISTS wod(
+  id INTEGER PRIMARY KEY, day TEXT, name TEXT, format TEXT, duration_min REAL, score TEXT,
+  hr_median INTEGER, hr_max INTEGER, rpe REAL, notes TEXT);
+CREATE TABLE IF NOT EXISTS cardio(
+  id INTEGER PRIMARY KEY, day TEXT, kind TEXT, distance_km REAL, duration_min REAL,
+  hr_median INTEGER, hr_max INTEGER, rpe REAL, notes TEXT);
+CREATE TABLE IF NOT EXISTS checkin(
+  day TEXT PRIMARY KEY, sleep_h REAL, soreness INTEGER, energy INTEGER, resting_hr INTEGER);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+# ----------------------------------------------------------------- helpers
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.executescript(SCHEMA)
+    return con
+
+
+def ask(prompt, default=None, cast=str, lo=None, hi=None, optional=False):
+    """Prompt until valid. Empty input -> default (or None if optional)."""
+    while True:
+        suffix = f" [{default}]" if default not in (None, "") else (" (optional)" if optional else "")
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if raw == "":
+            if default is not None:
+                return default
+            if optional:
+                return None
+            print("  Required.")
+            continue
+        try:
+            val = cast(raw)
+        except ValueError:
+            print("  Invalid value.")
+            continue
+        if (lo is not None and val < lo) or (hi is not None and val > hi):
+            print(f"  Must be between {lo} and {hi}.")
+            continue
+        return val
+
+
+def ask_date():
+    while True:
+        raw = input(f"Date YYYY-MM-DD [{date.today()}]: ").strip()
+        if not raw:
+            return str(date.today())
+        try:
+            return str(datetime.strptime(raw, "%Y-%m-%d").date())
+        except ValueError:
+            print("  Use format YYYY-MM-DD.")
+
+
+def choose(title, options):
+    print(f"\n{title}")
+    for i, o in enumerate(options, 1):
+        print(f"  {i}) {o}")
+    n = ask("Choose", cast=int, lo=1, hi=len(options))
+    return options[n - 1]
+
+
+def get_setting(con, key, default):
+    r = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return type(default)(r["value"]) if r else default
+
+
+def set_setting(con, key, value):
+    con.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, str(value)))
+    con.commit()
+
+
+def e1rm(weight, reps):
+    """Epley estimated 1RM; a true single is taken at face value."""
+    return weight if reps <= 1 else weight * (1 + reps / 30)
+
+
+def d(s):
+    return datetime.strptime(s, "%Y-%m-%d").date()
+
+
+# ----------------------------------------------------------------- logging
+def log_strength(con):
+    unit = get_setting(con, "unit", "kg")
+    lift = choose("Lift", LIFTS)
+    day = ask_date()
+    print("Enter one line per working set group (blank weight to finish).")
+    entries = []
+    while True:
+        w = ask(f"Weight ({unit})", cast=float, lo=0, optional=True)
+        if w is None:
+            break
+        reps = ask("Reps", cast=int, lo=1, hi=100)
+        sets = ask("Sets", default=1, cast=int, lo=1, hi=50)
+        entries.append((w, reps, sets))
+    if not entries:
+        print("Nothing logged.")
+        return
+    rpe = ask("Session RPE 1-10", cast=float, lo=1, hi=10, optional=True)
+    dur = ask("Total minutes on this lift", cast=float, lo=1, optional=True)
+    notes = ask("Notes", optional=True)
+
+    for w, reps, sets in entries:
+        # PR check BEFORE inserting
+        prev = con.execute("SELECT weight, reps FROM strength WHERE lift=?", (lift,)).fetchall()
+        prev_e = max([e1rm(r["weight"], r["reps"]) for r in prev], default=0)
+        prev_same = max([r["weight"] for r in prev if r["reps"] == reps], default=0)
+        con.execute(
+            "INSERT INTO strength(day,lift,weight,reps,sets,rpe,duration_min,notes) VALUES (?,?,?,?,?,?,?,?)",
+            (day, lift, w, reps, sets, rpe, dur, notes))
+        msgs = []
+        if reps == 1 and w > max([r["weight"] for r in prev if r["reps"] == 1], default=0):
+            msgs.append(f"NEW 1RM PR: {w:g}{unit}")
+        elif reps > 1 and w > prev_same and prev_same > 0:
+            msgs.append(f"NEW {reps}RM PR: {w:g}{unit} (was {prev_same:g})")
+        if e1rm(w, reps) > prev_e and prev_e > 0 and not msgs:
+            msgs.append(f"New estimated 1RM: {e1rm(w, reps):.1f}{unit}")
+        if not prev:
+            msgs.append("First entry for this lift - baseline set!")
+        print(f"  Logged {sets}x{reps} @ {w:g}{unit}  (est 1RM {e1rm(w, reps):.1f})")
+        for m in msgs:
+            print(f"  *** {m} ***")
+    con.commit()
+
+
+def log_wod(con):
+    day = ask_date()
+    name = ask("WOD name / description (e.g. 'Fran', '21-15-9 thrusters/pull-ups')")
+    fmt = choose("Format", WOD_FORMATS)
+    dur = ask("Duration in minutes", cast=float, lo=0.5)
+    score = ask("Score (time / rounds+reps / load)", optional=True)
+    hrmed = ask("HR median (bpm)", cast=int, lo=30, hi=240, optional=True)
+    hrmax = ask("HR max (bpm)", cast=int, lo=30, hi=240, optional=True)
+    rpe = ask("RPE 1-10", cast=float, lo=1, hi=10)
+    notes = ask("Notes", optional=True)
+    con.execute(
+        "INSERT INTO wod(day,name,format,duration_min,score,hr_median,hr_max,rpe,notes) VALUES (?,?,?,?,?,?,?,?,?)",
+        (day, name, fmt, dur, score, hrmed, hrmax, rpe, notes))
+    con.commit()
+    print("  WOD logged.")
+
+
+def log_cardio(con):
+    kind = choose("Type", CARDIO_TYPES)
+    day = ask_date()
+    dist = ask("Distance km", cast=float, lo=0, optional=True)
+    dur = ask("Duration minutes", cast=float, lo=1)
+    hrmed = ask("HR median (bpm)", cast=int, lo=30, hi=240, optional=True)
+    hrmax = ask("HR max (bpm)", cast=int, lo=30, hi=240, optional=True)
+    rpe = ask("RPE 1-10", cast=float, lo=1, hi=10)
+    notes = ask("Notes", optional=True)
+    con.execute(
+        "INSERT INTO cardio(day,kind,distance_km,duration_min,hr_median,hr_max,rpe,notes) VALUES (?,?,?,?,?,?,?,?)",
+        (day, kind, dist, dur, hrmed, hrmax, rpe, notes))
+    con.commit()
+    if dist:
+        if kind == "Row":
+            sec = dur * 60 / (dist * 2)  # per 500 m
+            print(f"  Logged. Avg split: {int(sec // 60)}:{int(sec % 60):02d} /500m")
+        elif kind == "Bike":
+            print(f"  Logged. Avg speed: {dist / (dur / 60):.1f} km/h")
+        else:
+            sec = dur * 60 / dist
+            print(f"  Logged. Avg pace: {int(sec // 60)}:{int(sec % 60):02d} /km")
+    else:
+        print("  Logged.")
+
+
+def log_checkin(con):
+    day = ask_date()
+    sleep = ask("Hours slept last night", cast=float, lo=0, hi=16)
+    sore = ask("Soreness 1 (fresh) - 5 (wrecked)", cast=int, lo=1, hi=5)
+    energy = ask("Energy 1 (drained) - 5 (great)", cast=int, lo=1, hi=5)
+    rhr = ask("Resting HR (bpm)", cast=int, lo=25, hi=150, optional=True)
+    con.execute("INSERT OR REPLACE INTO checkin VALUES (?,?,?,?,?)", (day, sleep, sore, energy, rhr))
+    con.commit()
+    print("  Check-in saved.")
+
+
+# ----------------------------------------------------------------- views
+def show_prs(con):
+    unit = get_setting(con, "unit", "kg")
+    print(f"\n{'Lift':<16}{'1RM':>9}{'Best est 1RM':>14}{'3RM':>9}{'5RM':>9}   Last trained")
+    print("-" * 72)
+    for lift in LIFTS:
+        rows = con.execute("SELECT * FROM strength WHERE lift=?", (lift,)).fetchall()
+        if not rows:
+            print(f"{lift:<16}{'-':>9}{'-':>14}{'-':>9}{'-':>9}   never")
+            continue
+
+        def best(n):
+            v = max([r["weight"] for r in rows if r["reps"] == n], default=None)
+            return f"{v:g}" if v else "-"
+
+        est = max(e1rm(r["weight"], r["reps"]) for r in rows)
+        last = max(r["day"] for r in rows)
+        print(f"{lift:<16}{best(1):>9}{est:>14.1f}{best(3):>9}{best(5):>9}   {last}")
+    print(f"(units: {unit}; est 1RM uses the Epley formula)")
+
+
+def show_history(con, limit=15):
+    items = []
+    for r in con.execute("SELECT * FROM strength"):
+        items.append((r["day"], f"LIFT   {r['lift']}: {r['sets']}x{r['reps']} @ {r['weight']:g}"
+                                f"{'  RPE ' + str(r['rpe']) if r['rpe'] else ''}"))
+    for r in con.execute("SELECT * FROM wod"):
+        hr = f"  HR {r['hr_median'] or '?'}/{r['hr_max'] or '?'}"
+        items.append((r["day"], f"WOD    {r['name']} ({r['format']}, {r['duration_min']:g} min){hr}"
+                                f"{'  score ' + r['score'] if r['score'] else ''}"))
+    for r in con.execute("SELECT * FROM cardio"):
+        dist = f" {r['distance_km']:g}km" if r["distance_km"] else ""
+        hr = f"  HR {r['hr_median'] or '?'}/{r['hr_max'] or '?'}"
+        items.append((r["day"], f"CARDIO {r['kind']}{dist} {r['duration_min']:g} min{hr}"))
+    items.sort(key=lambda x: x[0], reverse=True)
+    print(f"\nLast {limit} entries:")
+    for day, text in items[:limit]:
+        print(f"  {day}  {text}")
+    if not items:
+        print("  (nothing logged yet)")
+
+
+def lift_progress(con):
+    lift = choose("Lift", LIFTS)
+    rows = con.execute("SELECT day, weight, reps FROM strength WHERE lift=? ORDER BY day", (lift,)).fetchall()
+    if not rows:
+        print("  No data.")
+        return
+    by_day = {}
+    for r in rows:
+        by_day[r["day"]] = max(by_day.get(r["day"], 0), e1rm(r["weight"], r["reps"]))
+    top = max(by_day.values())
+    print(f"\n{lift} - best estimated 1RM per session")
+    for day, v in list(by_day.items())[-20:]:
+        print(f"  {day}  {v:6.1f}  {'#' * int(30 * v / top)}")
+
+
+# ----------------------------------------------------------------- advice
+def session_load_rows(con):
+    """Return list of (date, load, kind, rpe, hr_med, hr_max) for all sessions.
+    load = minutes x RPE (session-RPE method). Strength w/o minutes: 3 min per set."""
+    out = []
+    for r in con.execute("SELECT * FROM strength"):
+        mins = r["duration_min"] or (r["sets"] * 3)
+        rpe = r["rpe"] or 6
+        out.append((d(r["day"]), mins * rpe, "strength", r["rpe"], None, None, r["lift"], r["reps"]))
+    for r in con.execute("SELECT * FROM wod"):
+        out.append((d(r["day"]), r["duration_min"] * r["rpe"], "wod", r["rpe"], r["hr_median"], r["hr_max"], None, None))
+    for r in con.execute("SELECT * FROM cardio"):
+        out.append((d(r["day"]), r["duration_min"] * r["rpe"], "cardio", r["rpe"], r["hr_median"], r["hr_max"], r["kind"], None))
+    return out
+
+
+def advice(con):
+    today = date.today()
+    hrmax_set = get_setting(con, "max_hr", 190)
+    sessions = session_load_rows(con)
+    if not sessions:
+        print("\nLog a few sessions first and I'll have something to work with.")
+        return
+
+    tips, warns, good = [], [], []
+    train_days = {s[0] for s in sessions}
+
+    def load_between(a, b):  # inclusive days-ago range
+        return sum(s[1] for s in sessions if a <= (today - s[0]).days <= b)
+
+    # --- 1. Acute : chronic workload
+    acute = load_between(0, 6)
+    chronic_weeks = [load_between(7 + 7 * i, 13 + 7 * i) for i in range(4)]
+    history_days = (today - min(train_days)).days
+    if history_days >= 21 and sum(chronic_weeks) > 0:
+        chronic = statistics.mean(chronic_weeks)
+        ratio = acute / chronic if chronic else 0
+        if ratio > 1.5:
+            warns.append(f"Your last 7 days of load is {ratio:.1f}x your 4-week average. That spike is the classic "
+                         "injury/overreaching zone - make the next 2-3 days easy or take a full rest day.")
+        elif ratio > 1.3:
+            tips.append(f"Load is {ratio:.1f}x your recent average. Fine for a push week, but don't stack another one.")
+        elif ratio < 0.7:
+            tips.append(f"Load is only {ratio:.1f}x your recent average. If that's not a planned deload, "
+                        "you have room to add volume.")
+        else:
+            good.append(f"Training load is steady ({ratio:.1f}x your 4-week average) - a sustainable range.")
+
+    # --- 2. Consecutive days & rest days
+    streak, cursor = 0, today if today in train_days else today - timedelta(days=1)
+    while cursor in train_days:
+        streak += 1
+        cursor -= timedelta(days=1)
+    rest_last7 = sum(1 for i in range(7) if (today - timedelta(days=i)) not in train_days)
+    if streak >= 5:
+        warns.append(f"{streak} training days in a row. Take a rest day now - not tomorrow.")
+    elif streak >= 3:
+        tips.append(f"{streak} days in a row. Plan a rest or very easy day within the next 1-2 days.")
+    if rest_last7 == 0 and history_days >= 7:
+        warns.append("Zero rest days in the past 7 days. Aim for at least 1, ideally 2.")
+    elif rest_last7 >= 2:
+        good.append(f"{rest_last7} rest days in the last week - good recovery habits.")
+
+    # --- 3. Intensity & HR
+    two_weeks = [s for s in sessions if (today - s[0]).days <= 13]
+    hard = [s for s in two_weeks if s[3] and s[3] >= 9]
+    if len(hard) >= 4:
+        warns.append(f"{len(hard)} sessions at RPE 9+ in 14 days. You can't grind at that level every time; "
+                     "keep most sessions at RPE 6-8.")
+    hot = [s for s in two_weeks if s[4] and s[4] >= 0.88 * hrmax_set]
+    if len(hot) >= 3:
+        tips.append(f"{len(hot)} sessions with median HR above 88% of your max ({hrmax_set} bpm) in 14 days. "
+                    "That's a lot of time at the top end - balance with easier aerobic work.")
+    peaks = [s for s in two_weeks if s[5] and s[5] >= 0.97 * hrmax_set]
+    if peaks:
+        tips.append(f"Peak HR hit {max(s[5] for s in peaks)} bpm (>=97% of your set max). If this happens often, "
+                    "your max-HR setting may be too low - update it in Settings.")
+    easy_cardio = [s for s in sessions if s[2] == "cardio" and (today - s[0]).days <= 13
+                   and s[4] and 0.60 * hrmax_set <= s[4] <= 0.76 * hrmax_set]
+    if not easy_cardio:
+        tips.append("No zone-2 cardio (median HR ~60-75% of max) in the last 2 weeks. One 30-60 min easy run, "
+                    "bike or row per week builds the aerobic base that makes WODs less painful.")
+    else:
+        good.append(f"{len(easy_cardio)} easy aerobic session(s) logged recently - good base work.")
+
+    # --- 4. Lift frequency & stalls
+    for lift in LIFTS:
+        rows = con.execute("SELECT * FROM strength WHERE lift=?", (lift,)).fetchall()
+        if not rows:
+            tips.append(f"{lift}: never logged. Add it so progress and PRs can be tracked.")
+            continue
+        last = max(d(r["day"]) for r in rows)
+        gap = (today - last).days
+        limit = 14 if lift in OLYMPIC else 10
+        if gap > limit:
+            tips.append(f"{lift}: last trained {gap} days ago. Work it in this week"
+                        f"{' (technical lifts fade fast without practice)' if lift in OLYMPIC else ''}.")
+        # stall detection on e1RM over 8 weeks
+        cutoff = today - timedelta(weeks=8)
+        recent = [r for r in rows if d(r["day"]) >= cutoff]
+        older = [r for r in rows if d(r["day"]) < cutoff]
+        if older and len(recent) >= 4:
+            if max(e1rm(r["weight"], r["reps"]) for r in recent) <= max(e1rm(r["weight"], r["reps"]) for r in older):
+                tips.append(f"{lift}: no new estimated 1RM in 8+ weeks despite {len(recent)} entries. "
+                            "Try a different rep range, add pause/tempo work, or a short deload before retesting.")
+
+    # heavy lower-body day followed by a hard run/WOD
+    yday = today - timedelta(days=1)
+    heavy_lower = [s for s in sessions if s[0] >= yday and s[2] == "strength"
+                   and s[6] in ("Back Squat", "Deadlift") and (s[3] or 0) >= 8]
+    if heavy_lower:
+        tips.append("Heavy squat/deadlift in the last 24h: keep today's work upper-body or low-impact "
+                    "to protect your next lower-body session.")
+
+    # --- 5. Wellness
+    ci = con.execute("SELECT * FROM checkin ORDER BY day DESC LIMIT 7").fetchall()
+    recent_ci = [c for c in ci if (today - d(c["day"])).days <= 3]
+    if recent_ci:
+        sl = statistics.mean(c["sleep_h"] for c in recent_ci)
+        so = statistics.mean(c["soreness"] for c in recent_ci)
+        en = statistics.mean(c["energy"] for c in recent_ci)
+        if sl < 6.5:
+            warns.append(f"Sleep averaging {sl:.1f}h over the last few days. Under ~7h blunts strength and "
+                         "recovery; cut intensity or prioritise sleep.")
+        if so >= 4:
+            warns.append(f"Soreness averaging {so:.1f}/5. Swap intense work for mobility or Zone-2 today.")
+        if en <= 2:
+            warns.append(f"Energy averaging {en:.1f}/5. Low energy plus heavy training is a red flag - back off.")
+        if sl >= 7.5 and so <= 2.5 and en >= 4:
+            good.append("Sleep, soreness and energy all look great - a good window to push intensity.")
+    rhr = [(c["day"], c["resting_hr"]) for c in con.execute(
+        "SELECT * FROM checkin WHERE resting_hr IS NOT NULL ORDER BY day DESC LIMIT 30")]
+    if len(rhr) >= 8:
+        latest = statistics.mean(v for _, v in rhr[:2])
+        base = statistics.mean(v for _, v in rhr[2:])
+        if latest - base >= 6:
+            warns.append(f"Resting HR is ~{latest - base:.0f} bpm above your baseline. Often an early sign of "
+                         "fatigue, illness or poor sleep - consider a rest day.")
+
+    # --- 6. Deload cycle
+    weeks = [load_between(7 * i, 7 * i + 6) for i in range(4)]
+    if history_days >= 28 and min(weeks) > 0:
+        avg = statistics.mean(weeks)
+        if all(w >= 0.75 * avg for w in weeks) and avg > 0:
+            weekly_sessions = len([s for s in sessions if (today - s[0]).days <= 27]) / 4
+            if weekly_sessions >= 4:
+                tips.append("4 consecutive weeks of consistent hard training. A deload week (about 50-60% of "
+                            "normal volume, same movements, lighter loads) every 4-6 weeks keeps progress coming.")
+
+    # --- Output
+    print(f"\n==== Training & rest advice ({today}) ====")
+    for title, items in (("!! Watch out", warns), ("Suggestions", tips), ("Going well", good)):
+        if items:
+            print(f"\n{title}:")
+            for i in items:
+                print(f"  - {i}")
+    if not (warns or tips or good):
+        print("\nNothing stands out yet - keep logging, especially check-ins and HR data.")
+    verdict = "REST or very easy recovery today" if len(warns) >= 2 else (
+        "Train, but keep intensity moderate" if warns else "Green light - train as planned")
+    print(f"\nToday's call: {verdict}")
+    print("(Rule-based guidance from your own data, not medical advice. Pain or illness: see a professional.)")
+
+
+# ----------------------------------------------------------------- settings
+def settings(con):
+    print(f"\nCurrent: max HR = {get_setting(con, 'max_hr', 190)} bpm, units = {get_setting(con, 'unit', 'kg')}")
+    set_setting(con, "max_hr", ask("Max heart rate (220 - age is a rough guess; use a tested value if you have one)",
+                                   default=get_setting(con, "max_hr", 190), cast=int, lo=120, hi=230))
+    set_setting(con, "unit", ask("Weight unit (kg/lb)", default=get_setting(con, "unit", "kg")))
+    print("  Saved.")
+
+
+# ----------------------------------------------------------------- main
+MENU = [
+    ("Log strength / lift", log_strength),
+    ("Log CrossFit WOD", log_wod),
+    ("Log cardio (run / bike / row)", log_cardio),
+    ("Daily check-in (sleep, soreness, energy)", log_checkin),
+    ("View PRs", show_prs),
+    ("Lift progress chart", lift_progress),
+    ("Recent history", show_history),
+    ("Training & rest advice", advice),
+    ("Settings", settings),
+]
+
+
+def main():
+    con = db()
+    print("=== CrossFit Tracker ===")
+    while True:
+        print()
+        for i, (label, _) in enumerate(MENU, 1):
+            print(f"  {i}) {label}")
+        print("  0) Quit")
+        try:
+            n = ask("Select", cast=int, lo=0, hi=len(MENU))
+            if n == 0:
+                break
+            MENU[n - 1][1](con)
+        except (KeyboardInterrupt, EOFError):
+            print("\nBye.")
+            break
+
+
+if __name__ == "__main__":
+    main()
